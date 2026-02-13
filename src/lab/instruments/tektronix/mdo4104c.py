@@ -34,11 +34,11 @@ class MDO4104C(InstrumentBase):
     def _read_exact(self, n: int) -> bytes:
         """
         Read exactly n bytes.
-        NOTE: Your VisaTransport currently exposes only read_raw().
-        Many VISA backends return exactly one read chunk; not guaranteed.
-        If your backend returns partial data, you must add a read_bytes(n) method
-        in transport. For now, we implement a tolerant loop using read_raw().
+        Prefer a transport-level read_bytes(n) when available.
         """
+        if hasattr(self.io, "read_bytes"):
+            return self.io.read_bytes(n)  # type: ignore[attr-defined]
+
         chunks: list[bytes] = []
         got = 0
         while got < n:
@@ -91,7 +91,7 @@ class MDO4104C(InstrumentBase):
         on: bool = True,
         scale_v_per_div: float | None = None,
         offset_v: float | None = None,
-        coupling: Literal["DC", "AC", "GND"] | None = None,
+        coupling: Literal["DC", "AC", "DCREJ"] | None = None,
         termination_ohm: int | None = None,  # 50 or 1_000_000
         bandwidth_limit_hz: float | None = None,  # optional, if supported
     ) -> None:
@@ -116,13 +116,23 @@ class MDO4104C(InstrumentBase):
         self,
         source: str = "CH1",
         level_v: float = 1.0,
-        slope: Literal["RISE", "FALL"] = "RISE",
+        slope: Literal["RISE", "FALL", "EITH"] = "RISE",
         mode: Literal["AUTO", "NORM"] | None = "NORM",
     ) -> None:
         self._write_checked("TRIG:A:TYP EDGE")
         self._write_checked(f"TRIG:A:EDGE:SOU {source}")
         self._write_checked(f"TRIG:A:EDGE:SLO {slope}")
-        self._write_checked(f"TRIG:A:LEVel {level_v}")
+        src = source.upper()
+        if src.startswith("CH"):
+            self._write_checked(f"TRIG:A:LEV:{src} {level_v}")
+        elif src.startswith("D"):
+            self._write_checked(f"TRIG:A:LEV:{src} {level_v}")
+        elif src == "AUX":
+            self._write_checked(f"TRIG:A:LEV:AUXIN {level_v}")
+        else:
+            raise ValueError(
+                "Unsupported edge trigger source for trigger level; use CH1-CH4, D0-D15, or AUX"
+            )
         if mode is not None:
             self._write_checked(f"TRIG:A:MOD {mode}")
 
@@ -137,7 +147,7 @@ class MDO4104C(InstrumentBase):
 
     def set_trigger_edge_coupling(
         self,
-        coupling: Literal["DC", "AC", "HFREJ", "LFREJ", "NOISE"],
+        coupling: Literal["DC", "AC", "HFREJ", "LFREJ", "NOISEREJ"],
     ) -> None:
         """
         Set trigger A edge coupling.
@@ -147,22 +157,56 @@ class MDO4104C(InstrumentBase):
         - \"AC\"
         - \"HFREJ\"  (high-frequency reject)
         - \"LFREJ\"  (low-frequency reject)
-        - \"NOISE\"
+        - \"NOISEREJ\"
         """
         self._write_checked(f"TRIG:A:EDGE:COUP {coupling}")
+
+    def set_trigger_pulse_width(
+        self,
+        source: str = "CH1",
+        width_s: float = 1e-6,
+        when: Literal["LESS", "MORE", "EQUAL", "UNEQUAL"] = "MORE",
+        mode: Literal["AUTO", "NORM"] | None = "NORM",
+    ) -> None:
+        """
+        Configure A trigger as pulse width trigger with a single width threshold.
+
+        - when=LESS    -> LESSThan
+        - when=MORE    -> MOREthan
+        - when=EQUAL   -> EQual
+        - when=UNEQUAL -> UNEQual
+        """
+        when_map = {
+            "LESS": "LESSTHAN",
+            "MORE": "MORETHAN",
+            "EQUAL": "EQUAL",
+            "UNEQUAL": "UNEQUAL",
+        }
+        self._write_checked("TRIG:A:TYP PULS")
+        self._write_checked("TRIG:A:PULS:CLA WID")
+        self._write_checked(f"TRIG:A:PULS:WID:SOU {source}")
+        self._write_checked(f"TRIG:A:PULS:WID:WID {width_s}")
+        self._write_checked(f"TRIG:A:PULS:WID:WHE {when_map[when]}")
+        if mode is not None:
+            self._write_checked(f"TRIG:A:MOD {mode}")
 
     def set_timebase(
         self,
         sec_per_div: float | None = None,
         record_length: int | None = None,
-        position_s: float | None = None,  # optional horizontal position
+        position_percent: float | None = None,
+        position_s: float | None = None,  # deprecated alias for position_percent
     ) -> None:
         if sec_per_div is not None:
-            self._write_checked(f"HOR:MAIN:SCA {sec_per_div}")
+            self._write_checked(f"HOR:SCA {sec_per_div}")
         if record_length is not None:
             self._write_checked(f"HOR:RECO {record_length}")
-        if position_s is not None:
-            self._write_checked(f"HOR:POS {position_s}")
+        if position_percent is not None and position_s is not None:
+            raise ValueError("Use either position_percent or position_s, not both")
+        if position_percent is None:
+            position_percent = position_s
+        if position_percent is not None:
+            self._write_checked(f"HOR:POS {position_percent}")
 
     def set_acq_mode(self, mode: Literal["SAMP", "PEAK", "HIR", "AVE"] = "SAMP") -> None:
         """
@@ -187,7 +231,7 @@ class MDO4104C(InstrumentBase):
         self._write_checked("*CLS")
         self._write_checked("ACQ:STOPA SEQ")
         self._write_checked("ACQ:STATE STOP")
-        self._write_checked("SINGle")
+        self._write_checked("ACQ:STATE RUN")
 
         t0 = time.time()
         last_trig_state = ""
@@ -228,12 +272,12 @@ class MDO4104C(InstrumentBase):
     # -------------------------
     def _waveform_preamble(self) -> dict:
         """Snapshot WFMPRE (preamble) for current DATA:SOURCE."""
-        xincr = float(self.io.query("WFMPRE:XINCR?"))
-        xzero = float(self.io.query("WFMPRE:XZERO?"))
-        ymult = float(self.io.query("WFMPRE:YMULT?"))
-        yzero = float(self.io.query("WFMPRE:YZERO?"))
-        yoff = float(self.io.query("WFMPRE:YOFF?"))
-        npts = int(float(self.io.query("WFMPRE:NR_PT?")))
+        xincr = float(self.io.query("WFMOUTPRE:XINCR?"))
+        xzero = float(self.io.query("WFMOUTPRE:XZERO?"))
+        ymult = float(self.io.query("WFMOUTPRE:YMULT?"))
+        yzero = float(self.io.query("WFMOUTPRE:YZERO?"))
+        yoff = float(self.io.query("WFMOUTPRE:YOFF?"))
+        npts = int(float(self.io.query("WFMOUTPRE:NR_PT?")))
         return {
             "xincr": xincr,
             "xzero": xzero,
@@ -261,7 +305,7 @@ class MDO4104C(InstrumentBase):
           - RPBINARY: unsigned? (device dependent). Use RIBINARY by default.
         """
         self._write_checked(f"DATA:SOURCE CH{ch}")
-        self._write_checked(f"DATA:ENC {encoding}")
+        self._write_checked(f"DATA:ENCDG {encoding}")
         self._write_checked(f"DATA:WIDTH {width}")
 
         # Use explicit data window: default to full record
@@ -301,6 +345,26 @@ class MDO4104C(InstrumentBase):
 
         meta = {"ch": ch, **pre, "data_width": width, "data_enc": encoding}
         return Waveform(t=t, y=y, meta=meta)
+
+    def measure_delay_immediate(
+        self,
+        source_from: str,
+        source_to: str,
+        edge_from: Literal["RISE", "FALL"] = "RISE",
+        edge_to: Literal["RISE", "FALL"] = "RISE",
+        direction: Literal["FORW", "BACKW"] = "FORW",
+    ) -> float:
+        """
+        Return immediate delay measurement in seconds between two sources.
+        """
+        direction_map = {"FORW": "FORWARDS", "BACKW": "BACKWARDS"}
+        self._write_checked("MEAS:IMMED:TYP DEL")
+        self._write_checked(f"MEAS:IMMED:SOU1 {source_from}")
+        self._write_checked(f"MEAS:IMMED:SOU2 {source_to}")
+        self._write_checked(f"MEAS:IMMED:DEL:EDGE1 {edge_from}")
+        self._write_checked(f"MEAS:IMMED:DEL:EDGE2 {edge_to}")
+        self._write_checked(f"MEAS:IMMED:DEL:DIR {direction_map[direction]}")
+        return float(self.io.query("MEAS:IMMED:VAL?"))
 
     def fetch_waveforms(
         self,

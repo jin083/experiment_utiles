@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import pyvisa
 
+
 @dataclass
 class VisaTransport:
     resource: str
@@ -38,3 +39,11 @@ class VisaTransport:
     def read_raw(self) -> bytes:
         assert self._inst is not None, "Transport not opened"
         return bytes(self._inst.read_raw())
+
+    def read_bytes(self, n: int) -> bytes:
+        """
+        Read exactly n bytes from the instrument without stopping on termination.
+        Useful for IEEE 488.2 definite-length binary blocks.
+        """
+        assert self._inst is not None, "Transport not opened"
+        return bytes(self._inst.read_bytes(n, break_on_termchar=False))
